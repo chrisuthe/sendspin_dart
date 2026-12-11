@@ -239,6 +239,7 @@ void main() {
     test('onGroupUpdate fires when group/update message is handled', () {
       SendspinGroupState? received;
       player.onGroupUpdate = (g) => received = g;
+      const validGroupId = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 
       serverSends(
           player,
@@ -246,14 +247,14 @@ void main() {
             'type': 'group/update',
             'payload': {
               'playback_state': 'playing',
-              'group_id': 'g1',
+              'group_id': validGroupId,
               'group_name': 'Kitchen',
             },
           }));
 
       expect(received, isNotNull);
       expect(received!.playbackState, SendspinGroupPlaybackState.playing);
-      expect(received!.groupId, 'g1');
+      expect(received!.groupId, validGroupId);
       expect(received!.groupName, 'Kitchen');
     });
 

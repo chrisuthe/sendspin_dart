@@ -39,8 +39,9 @@ class _Fixture {
   }
 
   factory _Fixture(SendspinCodePairing codePairing,
-      {SendspinPairing? pairing}) {
+      {SendspinPairing? pairing, bool openWindow = false}) {
     final credentials = pairing ?? SendspinPairing.inMemory();
+    if (openWindow) credentials.openPairingWindow();
     final protocol = SendspinProtocol(
       playerName: 'P',
       identity: testIdentity,
@@ -179,8 +180,20 @@ void main() {
   });
 
   group('Dynamic Pairing Code flow', () {
-    test('pair-init carries the pairing index and a commitment', () {
+    test('without a pairing window the dynamic attempt is reported pending (RC2)',
+        () {
       final f = _Fixture(_dynamic());
+      f.activatePairing('dynamic_pairing_code', format: 'digits');
+      expect(f.sent.single, {
+        'type': 'client/pair-pending',
+        'payload': {'pairing_index': 1},
+      });
+      f.pairing.openPairingWindow();
+      expect(f.sent.last['type'], 'client/pair-init');
+    });
+
+    test('pair-init carries the pairing index and a commitment', () {
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
 
       expect(f.sentTypes, ['client/pair-init']);
@@ -192,7 +205,7 @@ void main() {
     });
 
     test('server/pair-init makes the client show a six-digit code', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -207,7 +220,7 @@ void main() {
     });
 
     test('the right code completes the pairing', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -250,7 +263,7 @@ void main() {
     });
 
     test('the server can then re-handshake to the new PSK', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -267,7 +280,8 @@ void main() {
     });
 
     test('the QR format shows a token and uses the 24-byte code', () {
-      final f = _Fixture(_dynamic(formats: const {'digits', 'qr_code'}));
+      final f = _Fixture(_dynamic(formats: const {'digits', 'qr_code'}),
+          openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'qr_code');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -284,7 +298,7 @@ void main() {
     });
 
     test('a wrong code asks for another round with the same code', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -307,7 +321,7 @@ void main() {
     });
 
     test('a round keyed for the wrong round number does not verify', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -319,7 +333,7 @@ void main() {
 
     test('after 20 failed rounds the client aborts and holds attempts back',
         () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -334,6 +348,7 @@ void main() {
         'payload': {'reason': 'pairing_code_mismatch'},
       });
       expect(f.pairing.isHoldingBack, isTrue);
+      expect(f.pairing.isPairingWindowExhausted, isTrue);
 
       // The method stays offered; a new attempt is held back.
       f.server.receivedJson.clear();
@@ -348,7 +363,7 @@ void main() {
     });
 
     test('a verified round resets the round count', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -431,15 +446,17 @@ void main() {
       expect(f.pairing.isPairingWindowOpen, isTrue);
     });
 
-    test('the fifth failed attempt closes the window', () {
+    test('the fifth failed attempt exhausts the window (RC2)', () {
       final f = _Fixture(staticCode());
       f.pairing.openPairingWindow();
       for (var attempt = 1; attempt <= 5; attempt++) {
         f.activatePairing('static_pairing_code');
         f.sendAuth(utf8.encode('00000000'), pairingIndex: attempt);
         f.sendConfirm();
-        expect(f.pairing.isPairingWindowOpen, attempt < 5);
+        expect(f.pairing.isPairingWindowExhausted, attempt >= 5);
       }
+      expect(f.pairing.isPairingWindowOpen, isTrue,
+          reason: 'RC2: exhausted window stays open for out-channel hold');
       f.server.receivedJson.clear();
       f.activatePairing('static_pairing_code');
       expect(f.sent.single['type'], 'client/pair-pending');
@@ -456,12 +473,15 @@ void main() {
       });
     });
 
-    test('closing the connection closes the window it was used on', () {
+    test('dropping the connection frees an unexhausted window (RC2)', () {
       final f = _Fixture(staticCode());
+      final other = _Fixture(staticCode(), pairing: f.pairing);
       f.pairing.openPairingWindow();
       f.activatePairing('static_pairing_code');
       f.protocol.resetForNewConnection();
-      expect(f.pairing.isPairingWindowOpen, isFalse);
+      expect(f.pairing.isPairingWindowOpen, isTrue);
+      other.activatePairing('static_pairing_code');
+      expect(other.sentTypes, ['client/pair-init']);
     });
 
     test('closePairingWindow closes it', () {
@@ -473,7 +493,7 @@ void main() {
 
   group('ending a code attempt', () {
     test('a server/activate abandons it and nothing is stored', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -485,7 +505,7 @@ void main() {
     });
 
     test('cancelPairing stops showing the code', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});
@@ -496,7 +516,7 @@ void main() {
 
     test('the attempt times out two minutes after pair-init', () {
       fakeAsync((async) {
-        final f = _Fixture(_dynamic());
+        final f = _Fixture(_dynamic(), openWindow: true);
         f.activatePairing('dynamic_pairing_code', format: 'digits');
         async.elapse(const Duration(seconds: 121));
         expect(f.sent.last['payload'], {'reason': 'attempt_timeout'});
@@ -519,8 +539,7 @@ void main() {
     void expectSilentClose(void Function(_Fixture f) act,
         {SendspinCodePairing? codePairing,
         String method = 'dynamic_pairing_code'}) {
-      final f = _Fixture(codePairing ?? _dynamic());
-      if (method == 'static_pairing_code') f.pairing.openPairingWindow();
+      final f = _Fixture(codePairing ?? _dynamic(), openWindow: true);
       f.activatePairing(method,
           format: method == 'dynamic_pairing_code' ? 'digits' : null);
       f.server.receivedJson.clear();
@@ -620,7 +639,7 @@ void main() {
         f.server.sendJson('server/activate', {'activities': <String>[]});
 
     test('a round counts once its code is being emitted', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       startRound(f);
       expect(f.pairing.roundsSinceVerified, 1);
       cancel(f);
@@ -628,14 +647,14 @@ void main() {
     });
 
     test('an attempt cancelled before its code was emitted does not count', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       cancel(f);
       expect(f.pairing.roundsSinceVerified, 0);
     });
 
     test('a round is counted once, not again when it fails', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       startRound(f);
       f.sendAuth(utf8.encode('000000'));
       f.sendConfirm();
@@ -644,7 +663,7 @@ void main() {
     });
 
     test('20 abandoned rounds hold the next attempt back', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       for (var i = 0; i < 20; i++) {
         expect(f.pairing.isHoldingBack, isFalse);
         startRound(f);
@@ -657,8 +676,8 @@ void main() {
 
     test('the count survives a restart', () async {
       final store = _MemoryStore();
-      final f =
-          _Fixture(_dynamic(), pairing: await SendspinPairing.load(store));
+      final f = _Fixture(_dynamic(),
+          pairing: await SendspinPairing.load(store), openWindow: true);
       startRound(f);
       startRound(f);
       await pumpEventQueue();
@@ -676,7 +695,7 @@ void main() {
     });
 
     test('nonce_A in a later round is a protocol error', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       startRound(f);
       f.sendAuth(utf8.encode('000000'));
       f.sendConfirm();
@@ -759,7 +778,7 @@ void main() {
       expect(pairing.isPairingWindowOpen, isTrue);
     });
 
-    test('opening a window that is open keeps its owner and failures', () {
+    test('a new opening gesture replaces an open window (RC2)', () {
       final pairing = SendspinPairing.inMemory()..openPairingWindow();
       final owner = Object();
       pairing.claimPairingWindow(owner);
@@ -767,17 +786,18 @@ void main() {
         pairing.recordWindowFailure(owner);
       }
       pairing.openPairingWindow();
-      expect(pairing.claimPairingWindow(Object()), isFalse);
-      pairing.recordWindowFailure(owner);
-      expect(pairing.isPairingWindowOpen, isFalse);
+      expect(pairing.claimPairingWindow(Object()), isTrue);
+      expect(pairing.isPairingWindowExhausted, isFalse);
     });
 
-    test('opening a window that is open does not extend its lifetime', () {
+    test('a new opening gesture resets the window lifetime (RC2)', () {
       fakeAsync((async) {
         final pairing = SendspinPairing.inMemory()..openPairingWindow();
         async.elapse(const Duration(minutes: 4));
         pairing.openPairingWindow();
         async.elapse(const Duration(seconds: 61));
+        expect(pairing.isPairingWindowOpen, isTrue);
+        async.elapse(const Duration(minutes: 4));
         expect(pairing.isPairingWindowOpen, isFalse);
       });
     });
@@ -814,7 +834,7 @@ void main() {
     });
 
     test('the emitted code cannot be used to change the CPace password', () {
-      final f = _Fixture(_dynamic());
+      final f = _Fixture(_dynamic(), openWindow: true);
       f.activatePairing('dynamic_pairing_code', format: 'digits');
       f.server
           .sendJson('server/pair-init', {'nonce_A': base64UrlNoPad(_nonceA)});

@@ -72,7 +72,17 @@ class SendspinBuffer {
   static const int deadbandUs = 100;
 
   /// Errors above this are corrected in one step instead of gradually.
-  static const int resyncThresholdUs = 1000;
+  ///
+  /// Per Sendspin 1.0.0-rc2, players should soft-correct any error that the
+  /// ±0.5% speed cap can bring back within ±1 ms in 10 seconds (50 ms + 1 ms
+  /// = 51 ms), reserving one-shot snaps for startup, full clear, underrun,
+  /// output-delay changes, or errors beyond this threshold.
+  static const int resyncThresholdUs = 51000;
+
+  /// Errors within this band use the gentle [_correctionStepUs] step; larger
+  /// soft-correctable errors raise the step up to the ±0.5% speed cap so
+  /// they return within ±1 ms inside 10 seconds.
+  static const int _gentleCorrectionMaxUs = 1000;
 
   /// Steady-state correction changes the playback speed by at most this
   /// fraction, measured over [speedWindowUs].
@@ -114,6 +124,10 @@ class SendspinBuffer {
   /// Local time just past the last sample handed out.
   int? _outputEndUs;
 
+  /// Server time just past the last frame consumed, across pulls, so a gap
+  /// from a missing chunk is filled with silence instead of soft-corrected.
+  int? _lastServerEndUs;
+
   /// Where the smoothed output clock expects the next pull to start, and
   /// its estimate of how much faster than the local clock the output
   /// device's sample clock runs.
@@ -145,7 +159,16 @@ class SendspinBuffer {
 
   /// Output delay in milliseconds, subtracted from every translated
   /// timestamp: audio is handed out that much earlier.
-  set outputDelayMs(int value) => _outputDelayUs = value * 1000;
+  ///
+  /// A change to `output_delay_ms` is a disturbance per Sendspin 1.0.0-rc2,
+  /// so playback realigns on the next pull instead of slewing over seconds.
+  set outputDelayMs(int value) {
+    final nextUs = value * 1000;
+    if (nextUs != _outputDelayUs) {
+      _outputDelayUs = nextUs;
+      _synced = false;
+    }
+  }
 
   /// Buffered audio not yet played, in milliseconds.
   int get bufferDepthMs => _bufferedUs ~/ 1000;
@@ -230,6 +253,7 @@ class SendspinBuffer {
     double start;
     if (expected == null ||
         (reportedUs - expected).abs() > outputClockResetUs) {
+      if (expected != null) _synced = false;
       start = reportedUs.toDouble();
     } else if (pullUs <= 0) {
       return expected.round();
@@ -253,6 +277,7 @@ class SendspinBuffer {
   void resetOutputClock() {
     _nextPullUs = null;
     _outputClockDrift = 0;
+    _synced = false;
   }
 
   /// Returns [count] interleaved samples whose first sample will be output
@@ -298,7 +323,7 @@ class SendspinBuffer {
     var resyncing = false;
     // Server time at which the chunk just played ran out, to measure the gap
     // to the next one independently of any drift error being worked off.
-    int? previousEndUs;
+    var previousEndUs = _lastServerEndUs;
 
     while (written < frames && _chunks.isNotEmpty) {
       final chunk = _chunks.first;
@@ -309,9 +334,20 @@ class SendspinBuffer {
       final errorUs = outputTimeUs + usOf(written) - _dueUs(chunk);
       if (firstChunk) _lastSyncErrorUs = errorUs;
 
-      if (!aligned || errorUs.abs() > resyncThresholdUs) {
+      // A gap between server chunk timestamps (missing chunk) is filled with
+      // silence rather than soft-corrected as clock drift.
+      final missingChunkGap = aligned &&
+          errorUs < 0 &&
+          previousEndUs != null &&
+          chunk.headUs - previousEndUs > deadbandUs;
+
+      if (!aligned ||
+          resyncing ||
+          errorUs.abs() > resyncThresholdUs ||
+          missingChunkGap) {
         // One-shot resynchronization: skip what is late, wait out what is
-        // early. This is the startup, underrun and discontinuity path.
+        // early. This is the startup, underrun, missing-chunk and
+        // discontinuity path.
         if (errorUs > 0) {
           final late = framesOf(errorUs);
           if (late >= chunk.remaining) {
@@ -326,12 +362,13 @@ class SendspinBuffer {
             // Not due within this pull. Stay unaligned so the next pull
             // lines it up exactly.
             _synced = false;
+            _lastServerEndUs = null;
             _outputEndUs = outputTimeUs + usOf(frames);
             return out;
           }
           written += early;
         }
-        resyncing = true;
+        resyncing = !missingChunkGap;
         aligned = true;
       } else if (firstChunk && errorUs.abs() > deadbandUs) {
         written += _softCorrect(
@@ -367,6 +404,7 @@ class SendspinBuffer {
 
     // Running dry breaks continuity: whatever comes next is lined up afresh.
     _synced = aligned && written >= frames;
+    _lastServerEndUs = _synced ? previousEndUs : null;
     _outputEndUs = outputTimeUs + usOf(frames);
     return out;
   }
@@ -383,11 +421,18 @@ class SendspinBuffer {
     final spent = _recentCorrections.fold<int>(0, (sum, c) => sum + c.$2);
     final allowance =
         (maxSpeedDeviation * speedWindowUs * rate / 1000000).floor() - spent;
-    final step = (_correctionStepUs * rate / 1000000).round();
     final needed = (errorUs.abs() * rate / 1000000).round();
-    final steps = (frames * 1000000 / rate / _correctionIntervalUs).round();
-
-    var n = (step < 1 ? 1 : step) * (steps < 1 ? 1 : steps);
+    int n;
+    if (errorUs.abs() > _gentleCorrectionMaxUs) {
+      // Larger soft-correctable error (1-51 ms): raise N up to the ±0.5%
+      // speed cap (allowance) so the error converges within 10 seconds.
+      final pullCap = (maxSpeedDeviation * frames).floor();
+      n = pullCap < 1 ? 1 : pullCap;
+    } else {
+      final step = (_correctionStepUs * rate / 1000000).round();
+      final steps = (frames * 1000000 / rate / _correctionIntervalUs).round();
+      n = (step < 1 ? 1 : step) * (steps < 1 ? 1 : steps);
+    }
     if (n > needed) n = needed;
     if (n > allowance) n = allowance;
     if (n <= 0) return 0;
@@ -413,12 +458,24 @@ class SendspinBuffer {
     return n;
   }
 
-  /// Discards all buffered audio, e.g. on `stream/clear` or `stream/end`.
-  /// The next audio is aligned to the timeline from scratch.
+  /// Discards buffered chunks whose server timestamp is at or after
+  /// [fromTimestampUs], keeping earlier chunks playing without interruption
+  /// (Sendspin 1.0.0-rc2 `stream/clear` with `from_timestamp`).
+  void clearFrom(int fromTimestampUs) {
+    final toRemove = _chunks.where((c) => c.timestampUs >= fromTimestampUs).toList();
+    for (final chunk in toRemove) {
+      _remove(chunk);
+    }
+  }
+
+  /// Discards all buffered audio, e.g. on `stream/clear` (without
+  /// `from_timestamp`) or `stream/end`. The next audio is aligned to the
+  /// timeline from scratch.
   void flush() {
     _chunks.clear();
     _bufferedUs = 0;
     _synced = false;
+    _lastServerEndUs = null;
     _lastSyncErrorUs = 0;
     _recentCorrections.clear();
   }

@@ -199,7 +199,7 @@ void main() {
 
     test('emits onStreamClear on stream/clear', () {
       var clearCalled = false;
-      protocol.onStreamClear = () => clearCalled = true;
+      protocol.onStreamClear = (_) => clearCalled = true;
 
       serverSends(
           protocol,
@@ -752,6 +752,7 @@ void main() {
     test('group/update full payload sets state and invokes callback', () {
       SendspinGroupState? received;
       protocol.onGroupUpdate = (g) => received = g;
+      const g1 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 
       serverSends(
           protocol,
@@ -759,28 +760,30 @@ void main() {
             'type': 'group/update',
             'payload': {
               'playback_state': 'playing',
-              'group_id': 'g1',
+              'group_id': g1,
               'group_name': 'Kitchen',
             },
           }));
 
       expect(protocol.state.groupState.playbackState,
           SendspinGroupPlaybackState.playing);
-      expect(protocol.state.groupState.groupId, 'g1');
+      expect(protocol.state.groupState.groupId, g1);
       expect(protocol.state.groupState.groupName, 'Kitchen');
       expect(received, isNotNull);
-      expect(received!.groupId, 'g1');
+      expect(received!.groupId, g1);
       expect(received!.groupName, 'Kitchen');
     });
 
     test('group/update replaces the previous group state', () {
+      const g1 = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+      const g2 = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBQ';
       serverSends(
           protocol,
           jsonEncode({
             'type': 'group/update',
             'payload': {
               'playback_state': 'playing',
-              'group_id': 'g1',
+              'group_id': g1,
               'group_name': 'Kitchen',
             },
           }));
@@ -791,14 +794,14 @@ void main() {
             'type': 'group/update',
             'payload': {
               'playback_state': 'stopped',
-              'group_id': 'g2',
+              'group_id': g2,
               'group_name': 'Solo',
             },
           }));
 
       expect(protocol.state.groupState.playbackState,
           SendspinGroupPlaybackState.stopped);
-      expect(protocol.state.groupState.groupId, 'g2');
+      expect(protocol.state.groupState.groupId, g2);
       expect(protocol.state.groupState.groupName, 'Solo');
     });
 
@@ -1287,18 +1290,20 @@ void main() {
         server.onJson = (msg) {
           if (msg['type'] != 'client/time') return;
           final t = (msg['payload'] as Map)['client_transmitted'] as int;
-          // The burst driver is not re-entrant; answer after it returns.
-          scheduleMicrotask(() => server.sendJson('server/time', {
-                'client_transmitted': t,
-                'server_received': t + offsetUs,
-                'server_transmitted': t + offsetUs,
-              }));
+          // Non-zero RTT so RC2 max_error > 0 accepts the sample.
+          Timer(const Duration(microseconds: 100), () {
+            server.sendJson('server/time', {
+              'client_transmitted': t,
+              'server_received': t + offsetUs + 50,
+              'server_transmitted': t + offsetUs + 50,
+            });
+          });
         };
 
         // First burst, started by the activation: the filter believes
         // server == local.
         activate(server, p);
-        async.flushMicrotasks();
+        async.elapse(const Duration(milliseconds: 5));
         expect(p.clock.sampleCount, 1);
 
         const hourUs = 3600000000;

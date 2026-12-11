@@ -422,7 +422,13 @@ class SendspinPlayer {
         protocol.state.copyWith(bufferDepthMs: _buffer!.bufferDepthMs));
   }
 
-  void _handleStreamClear() {
+  void _handleStreamClear(int? fromTimestampUs) {
+    if (fromTimestampUs != null) {
+      _buffer?.clearFrom(fromTimestampUs);
+      protocol.updatePipelineState(
+          protocol.state.copyWith(bufferDepthMs: _buffer?.bufferDepthMs ?? 0));
+      return;
+    }
     _buffer?.flush();
     _codec?.reset();
     protocol.updatePipelineState(protocol.state.copyWith(bufferDepthMs: 0));

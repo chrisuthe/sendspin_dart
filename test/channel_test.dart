@@ -360,13 +360,18 @@ void main() {
       expect((link.server.receivedJson.single['payload'] as Map)['b'], big);
     });
 
-    test('ignores JSON that is not a typed message object', () {
-      link.server.sendJsonText('[1,2,3]');
-      link.server.sendJsonText('{"type":5,"payload":{}}');
-      link.server.sendJsonText('{"type":"x/y","payload":[]}');
-      link.server.sendJsonText('not json at all');
-      expect(link.json, isEmpty);
-      expect(link.closes, isEmpty);
+    test('closes on malformed JSON or non-typed message object (RC2)', () {
+      for (final bad in [
+        '[1,2,3]',
+        '{"type":5,"payload":{}}',
+        '{"type":"x/y","payload":[]}',
+        'not json at all',
+      ]) {
+        final l = _Link()..channel.start();
+        l.server.sendJsonText(bad);
+        expect(l.json, isEmpty);
+        expect(l.closes, hasLength(1), reason: 'bad JSON: $bad');
+      }
     });
 
     test('a cleartext text message in transport mode closes silently', () {

@@ -132,7 +132,7 @@ void main() {
         rig.announce(0, rig.now(), 2);
         rig.server.sendJson('group/update', {
           'playback_state': 'playing',
-          'group_id': 'g',
+          'group_id': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
           'group_name': 'G',
         });
         rig.part(0, [7]);
@@ -290,11 +290,13 @@ void main() {
         rig.server.onJson = (msg) {
           if (msg['type'] != 'client/time') return;
           final t = (msg['payload'] as Map)['client_transmitted'] as int;
-          scheduleMicrotask(() => rig.server.sendJson('server/time', {
-                'client_transmitted': t,
-                'server_received': t + 7200000000,
-                'server_transmitted': t + 7200000000,
-              }));
+          Timer(const Duration(microseconds: 100), () {
+            rig.server.sendJson('server/time', {
+              'client_transmitted': t,
+              'server_received': t + 7200000000 + 50,
+              'server_transmitted': t + 7200000000 + 50,
+            });
+          });
         };
         rig.protocol.clock.reset();
         rig.async.elapse(const Duration(seconds: 25));

@@ -220,10 +220,10 @@ class SendspinChannel {
     try {
       json = _decodeMessage(utf8.decode(Uint8List.sublistView(message, 1)));
     } on FormatException {
-      return;
+      return _fail('malformed JSON message');
     }
-    // Anything that is not a typed message object is ignored.
-    if (json == null) return;
+    // Malformed type-0 JSON is a protocol error and must close the connection.
+    if (json == null) return _fail('malformed JSON message');
 
     if (json['type'] == 'noise/handshake') {
       final handshakeData = _handshakeData(json);

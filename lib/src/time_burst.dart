@@ -132,7 +132,7 @@ class SendspinTimeBurst {
     _responseTimeoutTimer = null;
     _pending = false;
 
-    if (_bestMaxError < 0 || maxError < _bestMaxError) {
+    if (maxError > 0 && (_bestMaxError < 0 || maxError < _bestMaxError)) {
       _bestMaxError = maxError;
       _bestOffset = offset;
       _bestTimeAdded = timeAdded;
@@ -163,7 +163,12 @@ class SendspinTimeBurst {
     if (!_started) return;
     _responseTimeoutTimer = null;
     _pending = false;
-    _advanceBurst();
+    // Per Sendspin 1.0.0-rc2: when a reply times out, the burst ends there
+    // and is not valid, so no measurement from it is fed to the filter.
+    _bestMaxError = -1;
+    _burstIndex = 0;
+    _interBurstTimer =
+        Timer(nextBurstDelay?.call() ?? burstInterval, _beginBurst);
   }
 
   void _advanceBurst() {
@@ -176,7 +181,7 @@ class SendspinTimeBurst {
   }
 
   void _completeBurst() {
-    if (_bestMaxError >= 0) {
+    if (_bestMaxError > 0) {
       onApplyBestSample?.call(_bestOffset, _bestMaxError, _bestTimeAdded);
       _burstsCompleted++;
     }

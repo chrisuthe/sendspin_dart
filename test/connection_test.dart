@@ -307,13 +307,15 @@ void main() {
       expect(activations.single.$1, {'playback'});
     });
 
-    test('the first activation starts clock sync and sends client/state', () {
+    test('the first activation starts clock sync (and holds player client/state)',
+        () {
       final protocol = _protocol();
       final server = connect(protocol, activate: false);
       activate(server, protocol);
       expect(server.receivedJson.map((m) => m['type']),
-          containsAll(['client/state', 'client/time']));
-      expect(sentOfType(protocol, 'client/state'), hasLength(1));
+          contains('client/time'));
+      // RC2: active player holds initial client/state until time filter count >= 1.
+      expect(sentOfType(protocol, 'client/state'), isEmpty);
     });
 
     test('an activation without a valid activities list is ignored', () {
@@ -594,7 +596,7 @@ void main() {
           'server_received': 1.5,
           'server_transmitted': <dynamic>[],
         },
-        'group/update': {'group_id': 7, 'group_name': <dynamic>[]},
+        'group/update': {'group_name': <dynamic>[]},
         'server/state': {'metadata': <dynamic>[], 'controller': 'x'},
         'stream/end': {'roles': 'player'},
       }.entries) {
@@ -846,7 +848,7 @@ void main() {
       expect(s.receivedJson, isEmpty);
       activate(s, p);
       expect(p.state.activeRoles, isNotEmpty);
-      expect(sentOfType(p, 'client/state'), hasLength(1));
+      expect(s.receivedJson.map((m) => m['type']), contains('client/time'));
     });
 
     test('application messages from the server are ignored during it', () {
@@ -956,7 +958,7 @@ void main() {
     test('stream/clear for another role does not clear the player', () {
       final protocol = _protocol();
       var cleared = 0;
-      protocol.onStreamClear = () => cleared++;
+      protocol.onStreamClear = (_) => cleared++;
       final server = connect(protocol);
       server.sendJsonText(_streamStart());
       server.sendJson('stream/clear', {

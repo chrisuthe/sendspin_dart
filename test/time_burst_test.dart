@@ -1,23 +1,5 @@
-import 'dart:async';
-
 import 'package:test/test.dart';
 import 'package:sendspin_dart/sendspin_dart.dart';
-
-/// Yields to the Dart event loop until [condition] becomes true or the
-/// timeout elapses. Used to wait for `Timer(Duration.zero, ...)` callbacks
-/// without depending on an empirical fixed number of awaits.
-Future<void> _pumpUntil(
-  bool Function() condition, {
-  Duration timeout = const Duration(seconds: 1),
-}) async {
-  final deadline = DateTime.now().add(timeout);
-  while (!condition()) {
-    if (DateTime.now().isAfter(deadline)) {
-      fail('pumpUntil: condition not met within $timeout');
-    }
-    await Future<void>.delayed(const Duration(milliseconds: 1));
-  }
-}
 
 void main() {
   group('SendspinTimeBurst', () {
@@ -133,47 +115,60 @@ void main() {
       burst.stop();
     });
 
-    test('response timeout advances the burst slot', () async {
-      // Use Duration.zero for the timeout so the slot timer fires on the
-      // next event-loop tick. _pumpUntil yields until the burst has sent
-      // every slot's message — no reliance on a hand-counted number of
-      // awaits.
+    test('response timeout ends and drops the burst without feeding the filter',
+        () async {
+      var applyCount = 0;
       final sent = <int>[];
       var nowUs = 0;
       final burst = SendspinTimeBurst(
         burstSize: 3,
-        responseTimeout: Duration.zero,
+        responseTimeout: const Duration(milliseconds: 10),
         burstInterval: const Duration(seconds: 10),
         now: () => ++nowUs,
-      )..onSendTimeMessage = sent.add;
-
-      burst.start();
-      await _pumpUntil(() => sent.length >= 3);
-
-      expect(sent.length, 3);
-      burst.stop();
-    });
-
-    test(
-        'completes a burst with no replies (all timeouts) and applies '
-        'nothing', () async {
-      var applyCount = 0;
-      final sent = <int>[];
-      final burst = SendspinTimeBurst(
-        burstSize: 2,
-        responseTimeout: Duration.zero,
-        burstInterval: const Duration(seconds: 10),
-        now: () => 1,
       )
         ..onSendTimeMessage = sent.add
         ..onApplyBestSample = (_, __, ___) => applyCount++;
 
       burst.start();
-      await _pumpUntil(() => sent.length >= 2);
-
+      // Slot 1 gets a valid reply; slot 2 times out.
+      burst.onTimeResponse(100, 50, 1);
       expect(sent.length, 2);
-      expect(applyCount, 0); // no samples → nothing to apply
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      // RC2: burst ends on timeout (no slot 3 sent) and no sample is applied.
+      expect(sent.length, 2);
+      expect(applyCount, 0);
       expect(burst.burstsCompleted, 0);
+      burst.stop();
+    });
+
+    test('ignores measurements with max_error <= 0', () {
+      var applyCount = 0;
+      int? appliedMaxError;
+      final burst = SendspinTimeBurst(
+        burstSize: 2,
+        responseTimeout: const Duration(seconds: 10),
+        burstInterval: const Duration(seconds: 10),
+        now: () => 1,
+      )
+        ..onSendTimeMessage = (_) {}
+        ..onApplyBestSample = (_, maxError, __) {
+          applyCount++;
+          appliedMaxError = maxError;
+        };
+
+      burst.start();
+      burst.onTimeResponse(100, 0, 1); // ignored
+      burst.onTimeResponse(200, -5, 2); // ignored
+      expect(applyCount, 0);
+      expect(burst.burstsCompleted, 0);
+
+      burst.reset();
+      burst.start();
+      burst.onTimeResponse(100, 0, 1); // ignored
+      burst.onTimeResponse(200, 40, 2); // applied
+      expect(applyCount, 1);
+      expect(appliedMaxError, 40);
       burst.stop();
     });
 

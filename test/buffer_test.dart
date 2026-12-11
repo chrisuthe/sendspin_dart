@@ -252,17 +252,50 @@ void main() {
       expect(left.last, left.first + 479, reason: 'contiguous across chunks');
     });
 
-    test('an error beyond 1 ms is corrected in one step, not gradually', () {
+    test('an error between 1 ms and 51 ms is soft-corrected without snapping',
+        () {
+      final s = _Skewed();
+      final b = s.buffer;
+      _addStream(b, 1000000, seconds: 5);
+      b.pullSamples(_pullFrames * 2, 1000000);
+      // The clock estimate moves: all audio is now due 5 ms earlier.
+      s.skewUs = -5000;
+      for (var p = 1; p <= 200; p++) {
+        b.pullSamples(_pullFrames * 2, 1000000 + p * _pullUs);
+      }
+      expect(b.resyncCount, 1,
+          reason: 'RC2 soft-corrects errors up to 50 ms without snapping');
+      expect(b.framesDropped, greaterThan(0));
+      expect(b.syncErrorUs.abs(), lessThan(SendspinBuffer.deadbandUs * 2));
+    });
+
+    test('an error beyond 51 ms is corrected in one step, not gradually', () {
       final s = _Skewed();
       final b = s.buffer;
       _addStream(b, 1000000);
       b.pullSamples(_pullFrames * 2, 1000000);
-      // The clock estimate moves: all audio is now due 3 ms earlier.
-      s.skewUs = -3000;
+      // Beyond what ±0.5% can converge in 10 seconds: snaps in one shot.
+      s.skewUs = -60000;
       final left = _left(b.pullSamples(_pullFrames * 2, 1010000));
-      expect(left.first, 1 + 480 + 144 + 1);
+      expect(left.first, 1 + 480 + 2880 + 1);
       expect(b.resyncCount, 2);
       expect(b.framesDropped, 0, reason: 'a resync is not a soft correction');
+    });
+
+    test('clearFrom discards chunks at or after from_timestamp and keeps earlier',
+        () {
+      final b = _buffer();
+      _add(b, 1000000, _ramp(100, _pullFrames));
+      _add(b, 1010000, _ramp(1000, _pullFrames));
+      _add(b, 1020000, _ramp(2000, _pullFrames));
+
+      b.clearFrom(1010000);
+      expect(b.bufferDepthMs, 10);
+      // Earlier chunk plays uninterrupted; new replacement audio at 1010000 plays next.
+      _add(b, 1010000, _ramp(5000, _pullFrames));
+      expect(_left(b.pullSamples(_pullFrames * 2, 1000000)).first, 100);
+      expect(_left(b.pullSamples(_pullFrames * 2, 1010000)).first, 5000);
+      expect(b.resyncCount, 1);
     });
 
     test('flush discards everything and the next chunk starts cleanly', () {

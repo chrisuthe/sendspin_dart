@@ -293,6 +293,7 @@ class SendspinPairing {
   int _rounds;
 
   bool _windowOpen = false;
+  bool _windowExhausted = false;
   int _windowFailures = 0;
   Object? _windowOwner;
   Timer? _windowTimer;
@@ -438,8 +439,12 @@ class SendspinPairing {
 
   /// Counts a dynamic-code round. Called when its code starts being
   /// emitted, so a round the server abandons is counted like one that fails.
+  /// Reaching [roundLimit] exhausts the active pairing window.
   Future<void> beginRound() {
     _rounds++;
+    if (_rounds >= roundLimit && _windowOpen) {
+      _windowExhausted = true;
+    }
     return _save();
   }
 
@@ -453,24 +458,35 @@ class SendspinPairing {
   /// Call this only for a deliberate operator action on the device.
   Future<void> releaseHoldBack() {
     _rounds = 0;
+    _windowExhausted = false;
     _notify();
     return _save();
   }
 
-  /// Whether a static-code pairing window is open.
+  /// Whether a code-based pairing window is open.
   bool get isPairingWindowOpen => _windowOpen;
 
-  /// Opens a pairing window: static-code attempts are accepted until one
-  /// succeeds, five fail, the connection using it drops, or [lifetime]
-  /// passes. Call this for a deliberate physical gesture on the device (a
-  /// button press), not for anything that can be triggered remotely. Does
-  /// nothing while a window is open: it keeps its lifetime, its failure
-  /// count and the connection using it.
+  /// Whether the open pairing window has been exhausted (5 static failures
+  /// or 20 dynamic rounds): it stays open for out-channel hold, but admits
+  /// no further attempts until a new opening gesture.
+  bool get isPairingWindowExhausted => _windowOpen && _windowExhausted;
+
+  /// Opens a pairing window: code-based attempts (both static and dynamic)
+  /// are accepted until one succeeds, the window is exhausted (five failed
+  /// static attempts or [roundLimit] dynamic rounds), operator cancellation,
+  /// or [lifetime] passes. Call this for a deliberate physical gesture on
+  /// the device, not for anything that can be triggered remotely. A new
+  /// opening gesture replaces any existing window.
   void openPairingWindow({Duration lifetime = const Duration(minutes: 5)}) {
-    if (_windowOpen) return;
+    _windowTimer?.cancel();
     _windowOpen = true;
+    _windowExhausted = false;
     _windowFailures = 0;
     _windowOwner = null;
+    if (_rounds >= roundLimit) {
+      _rounds = 0;
+      _save();
+    }
     _windowTimer = Timer(lifetime, closePairingWindow);
     _notify();
   }
@@ -480,30 +496,40 @@ class SendspinPairing {
     _windowTimer?.cancel();
     _windowTimer = null;
     _windowOpen = false;
+    _windowExhausted = false;
     _windowOwner = null;
   }
 
-  /// Whether [connection] may start a static-code attempt now: a window is
-  /// open, and it is not already tied to another connection. A window admits
-  /// attempts only on the connection that carried its first.
+  /// Whether [connection] may start a code-based attempt now: a window is
+  /// open, not exhausted, and not already tied to another connection.
   bool claimPairingWindow(Object connection) {
-    if (!_windowOpen) return false;
+    if (!_windowOpen || _windowExhausted) return false;
     _windowOwner ??= connection;
     return identical(_windowOwner, connection);
   }
 
-  /// Records a failed static-code attempt on [connection]; the fifth closes
-  /// the window. An attempt admitted by an earlier window does not count.
+  /// Records a failed static-code attempt on [connection]; the fifth
+  /// exhausts the window (keeping it open for out-channel hold, but
+  /// admitting no further attempts).
   void recordWindowFailure(Object connection) {
     if (!identical(_windowOwner, connection)) return;
     _windowFailures++;
-    if (_windowFailures >= windowFailureLimit) closePairingWindow();
+    if (_windowFailures >= windowFailureLimit) _windowExhausted = true;
   }
 
-  /// Closes the window if [connection] is the one using it: it dropped, or
-  /// completed a pairing.
+  /// Closes the window if [connection] is the one using it (e.g. completed
+  /// a pairing).
   void closePairingWindowFor(Object connection) {
     if (identical(_windowOwner, connection)) closePairingWindow();
+  }
+
+  /// Frees an unexhausted window's connection claim when [connection] drops,
+  /// allowing another connection's first attempt to claim it.
+  void releasePairingWindowFor(Object connection) {
+    if (identical(_windowOwner, connection) && !_windowExhausted) {
+      _windowOwner = null;
+      _notify();
+    }
   }
 
   Future<void> _save() async {

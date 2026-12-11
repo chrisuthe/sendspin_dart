@@ -1,6 +1,6 @@
 name: sendspin_dart
 description: Pure Dart client for the Sendspin 1.0.0-rc1 synchronized multi-room audio protocol used by Music Assistant.
-version: 0.1.0
+version: 0.2.0
 repository: https://github.com/chrisuthe/sendspin_dart
 
 environment:

@@ -89,10 +89,23 @@ class DeviceInfo {
     this.macAddress,
   });
 
+  /// Truncates [value] to at most [maxBytes] UTF-8 bytes without splitting a
+  /// multibyte code point.
+  static String _truncateUtf8(String value, int maxBytes) {
+    final bytes = utf8.encode(value);
+    if (bytes.length <= maxBytes) return value;
+    var end = maxBytes;
+    // Back up past UTF-8 continuation bytes (10xxxxxx) to a code point boundary.
+    while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+      end--;
+    }
+    return utf8.decode(bytes.sublist(0, end));
+  }
+
   Map<String, dynamic> toJson() => {
-        'product_name': productName,
-        'manufacturer': manufacturer,
-        'software_version': softwareVersion,
+        'product_name': _truncateUtf8(productName, 64),
+        'manufacturer': _truncateUtf8(manufacturer, 64),
+        'software_version': _truncateUtf8(softwareVersion, 64),
         if (macAddress != null) 'mac_address': macAddress,
       };
 }
@@ -247,6 +260,7 @@ class SendspinProtocol {
   /// The `available` and `min_buffer_ms` values last put on the wire, to
   /// notice when the time filter or the delay measurement changes them.
   bool? _reportedAvailable;
+  bool _initialStateSent = false;
   bool _stateHeld = false;
   int? _reportedMinBufferMs;
 
@@ -315,7 +329,12 @@ class SendspinProtocol {
   void Function(StreamConfig config)? onStreamConfig;
 
   /// Called when stream/clear is received.
-  void Function()? onStreamClear;
+  ///
+  /// When [fromTimestampUs] is null, all buffered audio must be discarded.
+  /// When non-null (Sendspin 1.0.0-rc2), only chunks at or after
+  /// [fromTimestampUs] (server clock µs) are discarded and earlier audio
+  /// keeps playing without interruption.
+  void Function(int? fromTimestampUs)? onStreamClear;
 
   /// Called when stream/end is received.
   void Function()? onStreamEnd;
@@ -454,8 +473,17 @@ class SendspinProtocol {
       // (or due later than its timer says).
       _evaluatePendingMetadata();
       _artwork.reevaluate();
-      // A player becomes available once the filter is synchronized.
-      _reportStateIfChanged();
+      // Per Sendspin 1.0.0-rc2: a client with an active player role holds
+      // its initial client/state until time filter count >= 1.
+      if (!_initialStateSent &&
+          _activated &&
+          _state.activeRoles.isNotEmpty &&
+          (!isRoleActive(SendspinRole.player) || _clock.sampleCount >= 1)) {
+        _sendState();
+      } else {
+        // A player becomes available once the filter is synchronized.
+        _reportStateIfChanged();
+      }
     };
     // Until the filter can translate timestamps the player is unavailable,
     // so do not wait a full burst interval for the second sample.
@@ -526,11 +554,18 @@ class SendspinProtocol {
       (!isRoleActive(SendspinRole.player) || _clock.isSynchronized);
 
   /// The `min_buffer_ms` reported to the server: the configured minimum, or
-  /// the value measured from chunk arrival delay when that is larger.
+  /// the value measured from chunk arrival delay when that is larger, clamped
+  /// to the spec range 0-5000.
   int get reportedMinBufferMs {
     final measured = _arrivalDelay.minBufferMs ?? 0;
-    return measured > _minBufferMs ? measured : _minBufferMs;
+    final raw = measured > _minBufferMs ? measured : _minBufferMs;
+    return raw.clamp(0, 5000);
   }
+
+  /// Whether persistent-configuration commands (`set_output_delay`) may be
+  /// advertised and accepted on this session. Per Sendspin 1.0.0-rc2, a client
+  /// holding any pairing record MUST NOT allow them on an unpaired session.
+  bool get _canSetPersistentConfig => isPaired || pairing.records.isEmpty;
 
   /// The format the player currently prefers, or null for no override. Must
   /// be one of [supportedFormats]. The server re-derives the stream format
@@ -611,7 +646,7 @@ class SendspinProtocol {
   /// `client_id` and `version` are not here: they travel in `client/init`.
   String buildClientHello() {
     final payload = <String, dynamic>{
-      'name': playerName,
+      'name': DeviceInfo._truncateUtf8(playerName, 64),
       'device_info': deviceInfo.toJson(),
       'supported_roles': roles.map((r) => r.wireValue).toList(),
       if (roles.contains(SendspinRole.player))
@@ -663,7 +698,10 @@ class SendspinProtocol {
         'min_buffer_ms': reportedMinBufferMs,
         'supported_commands': [
           for (final command in SendspinPlayerCommand.values)
-            if (_supportedCommands.contains(command)) command.wireValue,
+            if (_supportedCommands.contains(command) &&
+                (command != SendspinPlayerCommand.setOutputDelay ||
+                    _canSetPersistentConfig))
+              command.wireValue,
         ],
         if (_preferredFormat != null) 'format': _preferredFormat!.toJson(),
       };
@@ -686,6 +724,7 @@ class SendspinProtocol {
       _stateHeld = true;
       return;
     }
+    _initialStateSent = true;
     _reportedAvailable = isAvailable;
     _reportedMinBufferMs = reportedMinBufferMs;
     _sendApplication(buildClientState());
@@ -987,7 +1026,7 @@ class SendspinProtocol {
 
   void _stopTimers() {
     _endPairingAttempt();
-    pairing.closePairingWindowFor(this);
+    pairing.releasePairingWindowFor(this);
     _releasePairingRecord();
     _activateTimer?.cancel();
     _activateTimer = null;
@@ -1122,6 +1161,11 @@ class SendspinProtocol {
     for (final role in removed) {
       _handleRoleRemoved(role);
     }
+    // Per Sendspin 1.0.0-rc2: dropping 'playback' stops any active player
+    // stream even if player@v1 remains in active_roles.
+    if (_playerStreamActive && !activities.contains(activityPlayback)) {
+      _endPlayerStream();
+    }
 
     _updateState(
         _state.copyWith(activities: activities, activeRoles: newRoles));
@@ -1142,13 +1186,18 @@ class SendspinProtocol {
 
     // A role that defines a client/state object must be reported when it
     // becomes active, and a client with any active role sends an initial
-    // client/state.
-    if (added.isNotEmpty || (firstActivation && newRoles.isNotEmpty)) {
+    // client/state. Per Sendspin 1.0.0-rc2, when player is active the initial
+    // client/state is held until the time filter has at least one sample.
+    final waitingForClock = !_initialStateSent &&
+        isRoleActive(SendspinRole.player) &&
+        _clock.sampleCount < 1;
+    if (!waitingForClock &&
+        (added.isNotEmpty || (!_initialStateSent && newRoles.isNotEmpty))) {
       _sendState();
     }
     // Removing the player role can make the client available: nothing
     // depends on the clock any more.
-    _reportStateIfChanged();
+    if (!waitingForClock) _reportStateIfChanged();
 
     // Each pairing activation admits one attempt. The admissibility check
     // above has already established that the method is one this client
@@ -1194,7 +1243,8 @@ class SendspinProtocol {
   void _beginPairing(String method, String? format) {
     final held = switch (method) {
       'static_pairing_code' => !pairing.claimPairingWindow(this),
-      'dynamic_pairing_code' => pairing.isHoldingBack,
+      'dynamic_pairing_code' =>
+        pairing.isHoldingBack || !pairing.claimPairingWindow(this),
       _ => false,
     };
     if (held) {
@@ -1213,9 +1263,12 @@ class SendspinProtocol {
   void _startPendingPairing() {
     final pending = _pendingPairing;
     if (pending == null || !_channel.isEstablished) return;
-    final open = pending.method == 'static_pairing_code'
-        ? pairing.claimPairingWindow(this)
-        : !pairing.isHoldingBack;
+    final open = switch (pending.method) {
+      'static_pairing_code' => pairing.claimPairingWindow(this),
+      'dynamic_pairing_code' =>
+        !pairing.isHoldingBack && pairing.claimPairingWindow(this),
+      _ => true,
+    };
     if (!open) return;
     _pendingPairing = null;
     _startPairingAttempt(pending.method, pending.format);
@@ -1227,6 +1280,26 @@ class SendspinProtocol {
         List<int>.generate(pskLength, (_) => random.nextInt(256)));
   }
 
+  static bool _bytesEqual(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+  }
+
+  Uint8List _generateLongTermPsk() {
+    final devicePairingPsk = pairing.pairingPsk;
+    while (true) {
+      final candidate = _random32();
+      if (!_bytesEqual(candidate, sentinelPsk) &&
+          !_bytesEqual(candidate, devicePairingPsk)) {
+        return candidate;
+      }
+    }
+  }
+
   /// Sends `client/pair-init`, which starts the attempt and its timeout.
   ///
   /// - Pairing PSK: `client/pair-finalize` with the new long-term PSK
@@ -1236,7 +1309,8 @@ class SendspinProtocol {
   /// - Static code: carries nothing more; the server answers with
   ///   `server/pair-auth` once its operator has typed the code.
   void _startPairingAttempt(String method, String? format) {
-    final attempt = _PairingAttempt(method, format, _pairingIndex, _random32());
+    final attempt =
+        _PairingAttempt(method, format, _pairingIndex, _generateLongTermPsk());
     _attempt = attempt;
     _pairingAttemptTimer = Timer(pairingAttemptTimeout, () {
       _abortPairing('attempt_timeout');
@@ -1417,7 +1491,8 @@ class SendspinProtocol {
         // The server has persisted its record; persist ours.
         final method = attempt.method;
         _endPairingAttempt();
-        if (method == 'static_pairing_code') {
+        if (method == 'static_pairing_code' ||
+            method == 'dynamic_pairing_code') {
           pairing.closePairingWindowFor(this);
         }
         pairing
@@ -1541,10 +1616,19 @@ class SendspinProtocol {
   }
 
   void _handleGroupUpdate(Map<String, dynamic> payload) {
+    final rawGroupId = payload['group_id'];
+    String? groupId;
+    if (rawGroupId != null) {
+      if (rawGroupId is! String || _decodeField(rawGroupId, 32) == null) {
+        _channel.close('malformed group_id');
+        return;
+      }
+      groupId = rawGroupId;
+    }
     final groupState = SendspinGroupState(
       playbackState: SendspinGroupPlaybackState.fromWire(
           jsonString(payload['playback_state'])),
-      groupId: jsonString(payload['group_id']),
+      groupId: groupId,
       groupName: jsonString(payload['group_name']),
     );
     _updateState(_state.copyWith(groupState: groupState));
@@ -1569,15 +1653,10 @@ class SendspinProtocol {
     final delay = (clientReceived - clientTransmitted) -
         (serverTransmitted - serverReceived);
 
-    // Hand the parsed sample to the burst driver, which keeps the
-    // best-RTT sample of the burst and only feeds that one into the
-    // filter. The state-update callback wired in [_wireTimeBurst] runs
-    // when the burst completes.
-    // max_error is the filter's measurement uncertainty. A round trip that
-    // measures as zero (or negative, from timestamp granularity) would make
-    // it a zero-variance measurement and divide by zero inside the filter.
-    final maxError = delay ~/ 2 < 1 ? 1 : delay ~/ 2;
-    _timeBurst.onTimeResponse(offset, maxError, clientReceived);
+    // Hand the parsed sample to the burst driver, which keeps the lowest
+    // max_error > 0 sample of a valid burst and feeds only that one to the
+    // filter (Sendspin 1.0.0-rc2).
+    _timeBurst.onTimeResponse(offset, delay ~/ 2, clientReceived);
   }
 
   void _handleStreamStart(Map<String, dynamic> payload) {
@@ -1589,7 +1668,11 @@ class SendspinProtocol {
     }
 
     final audioFormat = jsonObject(payload['player']);
-    if (audioFormat == null || !isRoleActive(SendspinRole.player)) return;
+    if (audioFormat == null ||
+        !isRoleActive(SendspinRole.player) ||
+        !_state.activities.contains(activityPlayback)) {
+      return;
+    }
     final codecName = jsonString(audioFormat['codec']) ?? 'pcm';
     final channels = jsonInt(audioFormat['channels']) ?? 2;
     final sampleRate = jsonInt(audioFormat['sample_rate']) ?? 48000;
@@ -1626,7 +1709,8 @@ class SendspinProtocol {
 
   void _handleStreamClear(Map<String, dynamic> payload) {
     if (!_playerStreamActive || !_targetsPlayer(payload)) return;
-    onStreamClear?.call();
+    final fromTimestampUs = jsonInt(payload['from_timestamp']);
+    onStreamClear?.call(fromTimestampUs);
   }
 
   void _handleStreamEnd(Map<String, dynamic> payload) {
@@ -1658,7 +1742,11 @@ class SendspinProtocol {
     // Commands absent from the current supported_commands are ignored.
     final name = player['command'];
     final command = SendspinPlayerCommand.values
-        .where((c) => c.wireValue == name && _supportedCommands.contains(c))
+        .where((c) =>
+            c.wireValue == name &&
+            _supportedCommands.contains(c) &&
+            (c != SendspinPlayerCommand.setOutputDelay ||
+                _canSetPersistentConfig))
         .firstOrNull;
     switch (command) {
       case SendspinPlayerCommand.volume:
@@ -1782,9 +1870,15 @@ class SendspinProtocol {
     final type = data[0];
 
     if (type >= _binaryTypePlayerMin && type <= _binaryTypePlayerMax) {
+      if (!isRoleActive(SendspinRole.player) ||
+          !_state.activities.contains(activityPlayback)) {
+        return;
+      }
       if (type != _binaryTypeAudioChunk) return;
-      if (data.length < _audioChunkHeaderSize) return;
-      if (!isRoleActive(SendspinRole.player)) return;
+      if (data.length < _audioChunkHeaderSize) {
+        _channel.close('audio chunk shorter than 13 bytes');
+        return;
+      }
       final frame = parseBinaryFrame(data);
       _measureArrivalDelay(frame);
       onAudioFrame?.call(frame);
@@ -1879,7 +1973,7 @@ class SendspinProtocol {
     _helloReceived = false;
     _activated = false;
     _endPairingAttempt();
-    pairing.closePairingWindowFor(this);
+    pairing.releasePairingWindowFor(this);
     _releasePairingRecord();
     _pairingAborted = false;
     _pairingIndex = 0;
@@ -1890,6 +1984,7 @@ class SendspinProtocol {
     _artwork.reset();
     _held.clear();
     _reportedAvailable = null;
+    _initialStateSent = false;
     _stateHeld = false;
     _reportedMinBufferMs = null;
     _timeBurst.reset();

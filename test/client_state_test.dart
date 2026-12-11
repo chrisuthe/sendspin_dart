@@ -58,16 +58,19 @@ Map<String, dynamic> _built(SendspinProtocol protocol) =>
     (jsonDecode(protocol.buildClientState()) as Map<String, dynamic>)['payload']
         as Map<String, dynamic>;
 
-/// Answers each client/time so the time filter converges on offset 0.
+/// Answers each client/time after a 100 µs RTT so the time filter receives
+/// valid max_error > 0 measurements and converges on offset 0.
 void _answerTime(FakeServer server) {
   server.onJson = (msg) {
     if (msg['type'] != 'client/time') return;
     final t = (msg['payload'] as Map)['client_transmitted'] as int;
-    scheduleMicrotask(() => server.sendJson('server/time', {
-          'client_transmitted': t,
-          'server_received': t,
-          'server_transmitted': t,
-        }));
+    Timer(const Duration(microseconds: 100), () {
+      server.sendJson('server/time', {
+        'client_transmitted': t,
+        'server_received': t + 50,
+        'server_transmitted': t + 50,
+      });
+    });
   };
 }
 
@@ -158,49 +161,56 @@ void main() {
       expect(_built(protocol)['available'], isTrue);
     });
 
-    test('the initial state after activation reports available false', () {
+    test(
+        'withholds initial client/state until time filter has a sample (RC2)',
+        () {
       final protocol = _protocol();
       final server = connect(protocol, activate: false);
       activate(server, protocol);
-      final state = _lastState(protocol);
-      expect(state['available'], isFalse);
-      expect(state.containsKey('player'), isTrue,
-          reason: 'the player object is due as soon as the role is active');
+      expect(sentOfType(protocol, 'client/state'), isEmpty,
+          reason: 'RC2: active player holds initial client/state until count >= 1');
     });
 
-    test('a new state is sent when the time filter becomes synchronized', () {
+    test('sends initial state after first burst and available true once synced',
+        () {
       fakeAsync((async) {
         final protocol =
             _protocol(now: () => 1000000 + async.elapsed.inMicroseconds);
         final server = connect(protocol, activate: false);
         _answerTime(server);
         activate(server, protocol);
-        expect(_lastState(protocol)['available'], isFalse);
+        expect(sentOfType(protocol, 'client/state'), isEmpty);
 
-        // The second burst follows quickly while unsynchronized, so the
-        // player does not sit unavailable for a whole burst interval.
+        // First burst finishes -> count == 1 -> initial client/state sent.
+        // Second burst follows quickly -> synchronized -> available: true.
         async.elapse(const Duration(seconds: 1));
         expect(protocol.clock.isSynchronized, isTrue);
         final states = sentOfType(protocol, 'client/state');
         expect(states, hasLength(2));
+        expect(states.first['payload']['available'], isFalse);
         expect(states.last['payload']['available'], isTrue);
         protocol.dispose();
       });
     });
 
-    test('zero round-trip time measurements do not break the time filter', () {
-      // On a fast loopback the measured round trip can be 0 µs. That must
-      // not reach the filter as a zero-variance measurement.
+    test('zero round-trip time measurements (max_error == 0) are ignored (RC2)',
+        () {
       fakeAsync((async) {
         final protocol =
             _protocol(now: () => 1000000 + async.elapsed.inMicroseconds);
         final server = connect(protocol, activate: false);
-        _answerTime(server);
+        server.onJson = (msg) {
+          if (msg['type'] != 'client/time') return;
+          final t = (msg['payload'] as Map)['client_transmitted'] as int;
+          scheduleMicrotask(() => server.sendJson('server/time', {
+                'client_transmitted': t,
+                'server_received': t,
+                'server_transmitted': t,
+              }));
+        };
         activate(server, protocol);
-        async.elapse(const Duration(seconds: 60));
-        expect(protocol.clock.sampleCount, greaterThan(3));
-        expect(protocol.clock.precisionUs.isFinite, isTrue);
-        expect(protocol.clock.computeClientTime(5000000), 5000000);
+        async.elapse(const Duration(seconds: 15));
+        expect(protocol.clock.sampleCount, 0);
         protocol.dispose();
       });
     });
@@ -220,13 +230,13 @@ void main() {
       });
     });
 
-    test('available is re-reported when the player role is removed', () {
+    test('available is reported when the player role is removed', () {
       final protocol = _protocol(
           roles: const {SendspinRole.player, SendspinRole.controller});
       final server = connect(protocol, activate: false);
       activate(server, protocol);
-      // Unsynchronized player: unavailable.
-      expect(_lastState(protocol)['available'], isFalse);
+      // Active player without clock sync: initial client/state is held.
+      expect(sentOfType(protocol, 'client/state'), isEmpty);
       server.receivedJson.clear();
 
       // Without the player role nothing depends on the clock any more.
